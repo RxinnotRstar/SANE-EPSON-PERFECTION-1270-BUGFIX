@@ -11,6 +11,12 @@
 
 #define CYCLES 1
 
+enum
+{
+  BACKEND_FAILED = 1,
+  BACKEND_INIT_UNAVAILABLE = 2
+};
+
 /* Keep synchronized with backends using sanei_usb_init(); several helpers
    have a different name from their loadable backend module. */
 static const char *const backends[] = {
@@ -86,10 +92,25 @@ exercise_backend_in_child(const char *name)
 
       if (status != SANE_STATUS_GOOD)
         {
-          fprintf(stderr, "%s: sane_init cycle %d returned status %d\n", name,
-                  cycle + 1, status);
+          /* A headless build runner may lack a backend's config file, device,
+             or required access. Still exercise sane_exit after partial init. */
+          exit_backend();
+          if (baseline >= 0)
+            {
+              int current = count_open_fds();
+              if (current != baseline)
+                {
+                  fprintf(stderr, "%s: fd count changed after failed init "
+                          "(status %d, %d -> %d)\n", name, status, baseline,
+                          current);
+                  dlclose(module);
+                  return BACKEND_FAILED;
+                }
+            }
+          fprintf(stderr, "%s: init unavailable (status %d); cleanup passed\n",
+                  name, status);
           dlclose(module);
-          return 1;
+          return BACKEND_INIT_UNAVAILABLE;
         }
       status = get_devices(&devices, SANE_FALSE);
       exit_backend();
@@ -135,21 +156,23 @@ exercise_backend(const char *name)
     {
       int result = exercise_backend_in_child(name);
       fflush(NULL);
-      _exit(result ? EXIT_FAILURE : EXIT_SUCCESS);
+      _exit(result);
     }
   if (waitpid(child, &status, 0) < 0)
     {
       perror("waitpid");
       return 1;
     }
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+  if (!WIFEXITED(status)
+      || (WEXITSTATUS(status) != EXIT_SUCCESS
+          && WEXITSTATUS(status) != BACKEND_INIT_UNAVAILABLE))
     {
       if (WIFSIGNALED(status))
         fprintf(stderr, "%s: terminated by signal %d\n", name,
                 WTERMSIG(status));
       return 1;
     }
-  return 0;
+  return WEXITSTATUS(status);
 }
 
 int
@@ -157,10 +180,17 @@ main(void)
 {
   size_t i;
   int failures = 0;
+  int unavailable = 0;
 
   for (i = 0; i < sizeof(backends) / sizeof(backends[0]); ++i)
-    failures += exercise_backend(backends[i]);
-  printf("USB backend lifecycle: %lu backends, %d failures\n",
-         (unsigned long) (sizeof(backends) / sizeof(backends[0])), failures);
+    {
+      int result = exercise_backend(backends[i]);
+      failures += result == BACKEND_FAILED;
+      unavailable += result == BACKEND_INIT_UNAVAILABLE;
+    }
+  printf("USB backend lifecycle: %lu backends, %d init unavailable "
+         "(cleanup checked), %d failures\n",
+         (unsigned long) (sizeof(backends) / sizeof(backends[0])), unavailable,
+         failures);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
