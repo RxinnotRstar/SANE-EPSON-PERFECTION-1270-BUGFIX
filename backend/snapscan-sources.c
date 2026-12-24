@@ -1198,6 +1198,167 @@ static SANE_Status create_Inverter (SnapScan_Scanner *pss,
     return status;
 }
 
+
+/* StaggerAligner: Epson Perfection 1270 at full optical resolution (>=1200 dpi)
+   reads interleaved even/odd pixel columns from two physical CCD rows separated
+   along Y. Firmware leaves odd columns lagging by 'lag' lines (4 at 1200 dpi).
+   Emit even columns from raw line y and odd columns from raw line y + lag. */
+typedef struct
+{
+    TX_SOURCE_GUTS;
+    SANE_Byte *ring;
+    SANE_Byte *out_line;
+    SANE_Int lb_size;
+    SANE_Int stride;
+    SANE_Int npix;
+    SANE_Int lag;
+    SANE_Int cap_lines;
+    SANE_Int total_lines;
+    SANE_Int lines_read;
+    SANE_Int lines_emitted;
+    SANE_Int pos;
+} StaggerAligner;
+
+static SANE_Int StaggerAligner_remaining (Source *pself)
+{
+    StaggerAligner *ps = (StaggerAligner *) pself;
+    SANE_Int rem = (ps->total_lines - ps->lines_emitted) * ps->lb_size - ps->pos;
+    return (rem > 0) ? rem : 0;
+}
+
+static SANE_Status StaggerAligner_get (Source *pself, SANE_Byte *pbuf, SANE_Int *plen)
+{
+    StaggerAligner *ps = (StaggerAligner *) pself;
+    SANE_Status status = SANE_STATUS_GOOD;
+    SANE_Int remaining = *plen;
+
+    while (remaining > 0 && pself->remaining(pself) > 0 && !cancelRead)
+    {
+        if (ps->pos == 0)
+        {
+            SANE_Int want = ps->lines_emitted;
+            SANE_Int last_need = want + ps->lag;
+            SANE_Int odd_idx, max_avail, p, b;
+            SANE_Byte *even_row, *odd_row;
+            if (last_need > ps->total_lines - 1) last_need = ps->total_lines - 1;
+
+            while (ps->lines_read <= last_need)
+            {
+                SANE_Int idx = ps->lines_read;
+                SANE_Byte *dst = ps->ring + (idx % ps->cap_lines) * ps->lb_size;
+                SANE_Int got = 0;
+                while (got < ps->lb_size)
+                {
+                    SANE_Int chunk = ps->lb_size - got;
+                    SANE_Status st = TxSource_get (pself, dst + got, &chunk);
+                    if (st != SANE_STATUS_GOOD || chunk == 0)
+                    {
+                        if (st != SANE_STATUS_GOOD) status = st;
+                        break;
+                    }
+                    got += chunk;
+                }
+                if (got < ps->lb_size)
+                {
+                    memset (dst + got, 0, ps->lb_size - got);
+                    ps->lines_read = last_need + 1;
+                    break;
+                }
+                ps->lines_read++;
+            }
+
+            max_avail = last_need;
+            if (ps->lines_read - 1 < max_avail) max_avail = ps->lines_read - 1;
+            odd_idx = want + ps->lag;
+            if (odd_idx > max_avail) odd_idx = max_avail;
+            if (odd_idx < 0) odd_idx = 0;
+
+            even_row = ps->ring + (want % ps->cap_lines) * ps->lb_size;
+            odd_row  = ps->ring + (odd_idx % ps->cap_lines) * ps->lb_size;
+            for (p = 0; p < ps->npix; p++)
+            {
+                SANE_Byte *src = (p & 1) ? odd_row : even_row;
+                SANE_Byte *db = ps->out_line + p * ps->stride;
+                for (b = 0; b < ps->stride; b++) db[b] = src[p * ps->stride + b];
+            }
+        }
+        {
+            SANE_Int avail = ps->lb_size - ps->pos;
+            SANE_Int n = (remaining < avail) ? remaining : avail;
+            memcpy (pbuf, ps->out_line + ps->pos, n);
+            pbuf += n;
+            ps->pos += n;
+            remaining -= n;
+            if (ps->pos >= ps->lb_size)
+            {
+                ps->pos = 0;
+                ps->lines_emitted++;
+            }
+        }
+    }
+    *plen -= remaining;
+    if (cancelRead) return SANE_STATUS_CANCELLED;
+    return status;
+}
+
+static SANE_Status StaggerAligner_done (Source *pself)
+{
+    StaggerAligner *ps = (StaggerAligner *) pself;
+    SANE_Status status = TxSource_done (pself);
+    free (ps->ring); ps->ring = NULL;
+    free (ps->out_line); ps->out_line = NULL;
+    return status;
+}
+
+static SANE_Status StaggerAligner_init (StaggerAligner *pself,
+                                        SnapScan_Scanner *pss,
+                                        Source *psub)
+{
+    SANE_Status status = TxSource_init ((TxSource *) pself,
+                                       pss,
+                                       StaggerAligner_remaining,
+                                       TxSource_bytesPerLine,
+                                       TxSource_pixelsPerLine,
+                                       StaggerAligner_get,
+                                       StaggerAligner_done,
+                                       psub);
+    if (status == SANE_STATUS_GOOD)
+    {
+        pself->lb_size = TxSource_bytesPerLine ((Source *) pself);
+        pself->npix = TxSource_pixelsPerLine ((Source *) pself);
+        pself->stride = (pself->npix > 0) ? (pself->lb_size / pself->npix) : 1;
+        if (pself->stride < 1) pself->stride = 1;
+        pself->lag = (pss->res >= 1200) ? (pss->res / 300) : 4;
+        if (pself->lag < 1) pself->lag = 4;
+        pself->cap_lines = pself->lag + 1;
+        pself->total_lines = (pself->lb_size > 0) ? (TxSource_remaining ((Source *) pself) / pself->lb_size) : 0;
+        if (pself->total_lines < 1) pself->total_lines = (pss->lines > 0) ? pss->lines : 1;
+        pself->lines_read = 0;
+        pself->lines_emitted = 0;
+        pself->pos = 0;
+        pself->ring = (SANE_Byte *) malloc (pself->lb_size * pself->cap_lines);
+        pself->out_line = (SANE_Byte *) malloc (pself->lb_size);
+        if (pself->ring == NULL || pself->out_line == NULL)
+        {
+            DBG (DL_MAJOR_ERROR, "StaggerAligner_init: out of memory\n");
+            status = SANE_STATUS_NO_MEM;
+        }
+        DBG (DL_INFO, "StaggerAligner_init: lag=%d lb_size=%d stride=%d total_lines=%d\n",
+             pself->lag, pself->lb_size, pself->stride, pself->total_lines);
+    }
+    return status;
+}
+
+static SANE_Status create_StaggerAligner (SnapScan_Scanner *pss,
+                                          Source *psub,
+                                          Source **pps)
+{
+    *pps = (Source *) malloc (sizeof (StaggerAligner));
+    if (*pps == NULL) return SANE_STATUS_NO_MEM;
+    return StaggerAligner_init ((StaggerAligner *) *pps, pss, psub);
+}
+
+
 /* Source chain creation */
 
 static SANE_Status create_source_chain (SnapScan_Scanner *pss,
@@ -1256,6 +1417,13 @@ static SANE_Status create_source_chain (SnapScan_Scanner *pss,
             break;
         }
     }
+        if (status == SANE_STATUS_GOOD &&
+            pss->pdev->model == PERFECTION1270 &&
+            pss->res >= 1200 && pss->bpp_scan == 8 &&
+            (actual_mode(pss) == MD_COLOUR || actual_mode(pss) == MD_GREYSCALE))
+        {
+            status = create_StaggerAligner (pss, *pps, pps);
+        }
     return status;
 }
 
